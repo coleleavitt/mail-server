@@ -49,12 +49,35 @@ Line numbers refer to the `port/v1.1.0` head after these commits.
   The TXT value must be the only record at that name (mail-auth joins TXT strings with no separator). Existing tenant domains are not checked again.
 - Fix 13 resolves "sent by the tenant" the same way `assign_tenants` does: the return path counts only for authenticated mail, and domains are looked up when the request runs. A recipient-only tenant can still download the message body (`crates/jmap/src/blob/download.rs:316,336`), because the message was addressed to it. Its query filters (`text`, `to`) still match other tenants' recipients, as before.
 
-## Claude OAuth on the upstream AI layer (if Cole gets a license)
+## Carried forward after decision (follow-up request)
 
-Not implemented. A possible mapping:
+After the first pass, the parent asked for two more groups. Outcome:
 
-- `crates/common/src/enterprise/ai/config.rs:52` `enum AuthStyle { Bearer, Header(&'static str) }`. Anthropic models use `Header("x-api-key")` (`:152`). `build_headers` (`:331`) puts the key into the client's default headers once, in `AiModel::build`.
-- An OAuth token expires, so it cannot be a default header. Add an Anthropic auth variant (for example `AuthStyle::AnthropicOAuth`) that adds no key in `build_headers`. Have `AiModel::attempt` (`ai/transport.rs`) call `.bearer_auth(token)` with a token from a store, and add `anthropic-beta: oauth-2025-04-20`.
-- Store the tokens with single-flight refresh in the lookup store, as in the fork's `common::enterprise::anthropic`. Keep the fork's hardening: refresh with `try_lock`, send the token only to `https://api.anthropic.com` with verified TLS, and no redirects.
-- The fork's PKCE login, exchange and logout REST endpoints have no home now. They would become an `x:Action` variant (or a registry object) plus a WebUI page.
-- Check Anthropic's terms first: a Claude subscription OAuth token may not be permitted for a server-side integration.
+### Group A: `dev_enterprise` license bypass (d59cbfe8, e3c07bef): not ported
+
+The Stalwart Enterprise License forbids this, also for personal builds:
+
+- §3.2: "Licensee is required to use valid License Keys issued by Licensor to run the Software, including any modified versions. Any attempts to bypass the License Key requirement is a violation of this Agreement."
+- §4.3: "Licensee is strictly prohibited from altering, removing, or in any way tampering with the License Key validation system within the Software."
+- §4.5 lets you copy the source for development and testing without a subscription. It does not allow removing the key check.
+
+Options: ask Stalwart Labs for a trial or development key (support.stalw.art, hello@stalw.art), or run without the Enterprise features.
+
+### Group B: Claude subscription OAuth (8f4e4cf5, 88e9900b and the related hardening): not ported
+
+The fork signs in with Claude Code's OAuth client (`9d1c250a-e61b-44d9-88ed-5944d1962f5e`, scope `user:sessions:claude_code`). It then routes the mail server's inference through a Claude Free, Pro or Max subscription. Anthropic's terms, revised in February 2026, do not allow subscription OAuth tokens in third-party tools. Anthropic has blocked this server-side since April 2026, so it would also stop working.
+
+Upstream already supports Anthropic with a Console API key: `AiModel::Anthropic`, `x-api-key`, `ai/config.rs:152`. The redirect fix in `7483428f` covers it. Use an API key for the spam classifier.
+
+### Group B: LLM spam classifier hardening (e860f2eb): status **a**, already upstream
+
+| Fork protection | Upstream v1.1.0 equivalent |
+|---|---|
+| Subject and body fenced in nonce-tagged untrusted delimiters | The email is serialized as JSON between `<email>` and `</email>`. Every `<` is escaped to `\u003c` (`ai/verdict.rs:117-119,279-286`), so the content cannot close the fence. The system prompt marks it as untrusted (`ai/verdict.rs:221-224`). |
+| Body capped at 8000 chars | Capped at `maxInputChars` characters, default 6000, cut on a character boundary (`spam-filter/src/analysis/ai/facts.rs:418-426,514`; `registry/src/schema/structs_impl.rs:63506`). |
+| Multibyte-safe explanation length | `truncate_reason` uses `floor_char_boundary(MAX_REASON_LEN)` (`ai/verdict.rs:653-656`). |
+
+### Other items in the request
+
+- `x:Action` variants (`AnthropicOAuth*`, `AiModelTest`): not added. The OAuth actions fall with Group B. `AiModelTest` alone would mean adding an action to the generated registry schema. That can be a separate change if wanted.
+- The fork's 37 unit tests cover the OAuth PKCE flow, the token store and the fork's own LLM request and response code. None of that code is on this branch, so they do not apply. The three `dev_enterprise` tests fall with Group A.

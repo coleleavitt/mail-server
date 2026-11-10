@@ -21,6 +21,12 @@ use registry::{
     },
     types::map::Map,
 };
+// SPDX-SnippetBegin
+// SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+// SPDX-License-Identifier: LicenseRef-SEL
+#[cfg(feature = "enterprise")]
+use registry::schema::structs::Tenant;
+// SPDX-SnippetEnd
 use std::{borrow::Cow, sync::Arc};
 use types::id::Id;
 use utils::outbound::{
@@ -88,14 +94,19 @@ pub(crate) async fn validate_domain(
 
     let check_name =
         old_domain.is_none_or(|old| old.name != domain.name && !old.aliases.contains(&domain.name));
-    let mut lookups = Vec::with_capacity(usize::from(check_name) + domain.aliases.len() * 2);
+    let new_aliases = domain
+        .aliases
+        .iter()
+        .filter(|alias| {
+            *alias != &domain.name
+                && old_domain.is_none_or(|old| !old.aliases.contains(*alias) && &old.name != *alias)
+        })
+        .collect::<Vec<_>>();
+    let mut lookups = Vec::with_capacity(usize::from(check_name) + new_aliases.len() * 2);
     if check_name {
         lookups.push((Property::Aliases, domain.name.as_bytes()));
     }
-    for alias in domain.aliases.iter().filter(|alias| {
-        *alias != &domain.name
-            && old_domain.is_none_or(|old| !old.aliases.contains(*alias) && &old.name != *alias)
-    }) {
+    for alias in &new_aliases {
         lookups.push((Property::Name, alias.as_bytes()));
         lookups.push((Property::Aliases, alias.as_bytes()));
     }
@@ -114,6 +125,23 @@ pub(crate) async fn validate_domain(
             })
             .with_object_id(existing)));
     }
+
+    // SPDX-SnippetBegin
+    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+    // SPDX-License-Identifier: LicenseRef-SEL
+    #[cfg(feature = "enterprise")]
+    if let Some(tenant_id) = set.access_token.tenant_id() {
+        let claimed = check_name
+            .then_some((Property::Name, &domain.name))
+            .into_iter()
+            .chain(new_aliases.iter().map(|alias| (Property::Aliases, *alias)));
+        for (property, name) in claimed {
+            if let Err(err) = verify_tenant_domain(set, tenant_id, name).await? {
+                return Ok(Err(err.with_property(property)));
+            }
+        }
+    }
+    // SPDX-SnippetEnd
 
     // Schedule DNS update task
     let will_trigger_dkim = matches!(domain.dkim_management, DkimManagement::Automatic(_))
@@ -251,6 +279,43 @@ fn is_issuable_name(name: &str, domain: &Domain) -> bool {
 #[cfg(feature = "enterprise")]
 fn tenant_id(domain: &Domain) -> Option<Id> {
     domain.member_tenant_id
+}
+
+/// A tenant administrator may only add a domain name whose DNS it controls,
+/// proven by a TXT record at `_stalwart-verification.<name>` that holds exactly
+/// `stalwart-tenant=<tenant name>`. Otherwise a tenant could add a domain such as
+/// gmail.com and receive the queued messages and reports of other tenants for it.
+#[cfg(feature = "enterprise")]
+async fn verify_tenant_domain(
+    set: &RegistrySetResponse<'_>,
+    tenant_id: u32,
+    name: &str,
+) -> trc::Result<Result<(), SetError<Property>>> {
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    if psl::suffix_str(&name).is_none_or(|suffix| suffix == name) {
+        return Ok(Err(SetError::invalid_properties().with_description(
+            format!("{name:?} is a public suffix and cannot be added"),
+        )));
+    }
+
+    let Some(tenant) = set
+        .server
+        .registry()
+        .object::<Tenant>(tenant_id.into())
+        .await?
+    else {
+        return Ok(Err(
+            SetError::forbidden().with_description("Tenant not found")
+        ));
+    };
+    let record = format!("_stalwart-verification.{name}.");
+    let expected = format!("stalwart-tenant={}", tenant.name);
+    match set.server.core.smtp.resolvers.dns.txt_raw_lookup(&record).await {
+        Ok(txt) if txt.trim_ascii() == expected.as_bytes() => Ok(Ok(())),
+        _ => Ok(Err(SetError::invalid_properties().with_description(format!(
+            "Publish a TXT record at {record} containing {expected:?} to prove control of {name:?}"
+        )))),
+    }
 }
 // SPDX-SnippetEnd
 

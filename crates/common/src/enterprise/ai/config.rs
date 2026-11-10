@@ -23,6 +23,7 @@ use registry::{
 use reqwest::{
     Url,
     header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue},
+    redirect::Policy,
 };
 use std::{sync::Arc, time::Duration};
 use store::registry::bootstrap::Bootstrap;
@@ -226,8 +227,10 @@ impl AiModel {
         };
 
         let timeout = common.timeout.into_inner();
+        // A redirect would resend the API key header and the request body to the new location
         let client = match utils::http::http_client_builder(common.allow_invalid_certs)
             .default_headers(headers)
+            .redirect(Policy::none())
             .connect_timeout(timeout.min(MAX_CONNECT_TIMEOUT))
             .build()
         {

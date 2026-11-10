@@ -10,6 +10,7 @@
 
 use super::{ArchivedMessage, FROM_UNAUTHENTICATED, FROM_UNAUTHENTICATED_DMARC, Message};
 use common::Server;
+use trc::AddContext;
 use utils::DomainPart;
 
 impl Message {
@@ -67,10 +68,71 @@ impl Message {
         }
         Ok(owner)
     }
+
+    /// The recipients a tenant may see and change, one flag per recipient, or
+    /// `None` when the tenant sent the message and may act on all of them.
+    pub async fn tenant_recipients(
+        &self,
+        server: &Server,
+        tenant_id: u32,
+    ) -> trc::Result<Option<Vec<bool>>> {
+        tenant_recipients(
+            server,
+            tenant_id,
+            self.flags,
+            &self.return_path,
+            self.recipients.iter().map(|rcpt| rcpt.domain_part()),
+        )
+        .await
+    }
 }
 
 impl ArchivedMessage {
     pub fn has_tenant(&self, tenant_id: u32) -> bool {
         self.tenant_ids.iter().any(|id| id.to_native() == tenant_id)
     }
+
+    pub async fn tenant_recipients(
+        &self,
+        server: &Server,
+        tenant_id: u32,
+    ) -> trc::Result<Option<Vec<bool>>> {
+        tenant_recipients(
+            server,
+            tenant_id,
+            self.flags.to_native(),
+            &self.return_path,
+            self.recipients.iter().map(|rcpt| rcpt.domain_part()),
+        )
+        .await
+    }
+}
+
+async fn tenant_recipients<'x>(
+    server: &Server,
+    tenant_id: u32,
+    flags: u64,
+    return_path: &str,
+    recipient_domains: impl Iterator<Item = &'x str>,
+) -> trc::Result<Option<Vec<bool>>> {
+    let is_tenant_domain = async |domain: &str| {
+        server
+            .domain(domain)
+            .await
+            .caused_by(trc::location!())
+            .map(|domain| domain.is_some_and(|domain| domain.id_tenant == Some(tenant_id)))
+    };
+
+    if flags & (FROM_UNAUTHENTICATED | FROM_UNAUTHENTICATED_DMARC) == 0
+        && let Some(domain) = return_path.try_domain_part()
+        && is_tenant_domain(domain).await?
+    {
+        return Ok(None);
+    }
+
+    let mut recipients = Vec::new();
+    for domain in recipient_domains {
+        recipients.push(is_tenant_domain(domain).await?);
+    }
+    Ok(Some(recipients))
 }

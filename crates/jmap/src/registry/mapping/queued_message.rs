@@ -87,7 +87,24 @@ pub(crate) async fn queued_message_set(
             set.response.not_updated.append(id, SetError::not_found());
             continue;
         }
+        #[cfg(feature = "enterprise")]
+        let tenant_recipients = match tenant_id {
+            Some(tenant_id) => {
+                archived_message
+                    .inner
+                    .tenant_recipients(set.server, tenant_id)
+                    .await?
+            }
+            None => None,
+        };
         // SPDX-SnippetEnd
+        #[cfg(not(feature = "enterprise"))]
+        let tenant_recipients: Option<Vec<bool>> = None;
+        let can_change = |idx: usize| {
+            tenant_recipients
+                .as_ref()
+                .is_none_or(|visible| visible.get(idx).copied().unwrap_or(false))
+        };
 
         // Process patches
         let mut message = map_message(archived_message.inner, queue_id);
@@ -112,6 +129,17 @@ pub(crate) async fn queued_message_set(
         let mut modified_rcpts = AHashSet::new();
         let mut queued_message = archived_message.deserialize()?;
         let prev_events = queued_message.next_events();
+        if tenant_recipients.is_some()
+            && (queued_message.env_id.as_deref() != message.env_id.as_deref()
+                || queued_message.priority as i64 != message.priority)
+        {
+            set.response.not_updated.append(
+                id,
+                SetError::forbidden()
+                    .with_description("Only the sender can change the message properties"),
+            );
+            continue;
+        }
         if queued_message.env_id.as_deref() != message.env_id.as_deref() {
             queued_message.env_id = message.env_id.as_deref().map(|v| v.into());
             has_changes = true;
@@ -121,10 +149,11 @@ pub(crate) async fn queued_message_set(
             has_changes = true;
         }
         for (idx, rcpt) in queued_message.recipients.iter_mut().enumerate() {
-            if !message
-                .recipients
-                .iter()
-                .any(|(address, _)| address.as_str() == rcpt.address.as_ref())
+            if can_change(idx)
+                && !message
+                    .recipients
+                    .iter()
+                    .any(|(address, _)| address.as_str() == rcpt.address.as_ref())
             {
                 rcpt.status = Status::PermanentFailure(Box::new(ErrorDetails {
                     entity: "localhost".into(),
@@ -148,6 +177,9 @@ pub(crate) async fn queued_message_set(
                 );
                 continue 'outer;
             };
+            if !can_change(idx) {
+                continue;
+            }
             let mut changed = false;
             if rcpt.orcpt.as_deref() != queued_rcpt.orcpt.as_deref() {
                 queued_rcpt.orcpt = rcpt.orcpt.as_deref().map(|v| v.into());
@@ -271,6 +303,55 @@ pub(crate) async fn queued_message_set(
             set.response.not_destroyed.append(id, SetError::not_found());
             continue;
         }
+        #[cfg(feature = "enterprise")]
+        if let Some(tenant_id) = tenant_id
+            && let Some(visible) = message
+                .message
+                .tenant_recipients(set.server, tenant_id)
+                .await?
+        {
+            // The message also goes to other tenants: cancel only this tenant's recipients
+            let mut message = message;
+            let prev_events = message.message.next_events();
+            let mut modified_rcpts = AHashSet::new();
+            for (idx, rcpt) in message.message.recipients.iter_mut().enumerate() {
+                if visible.get(idx).copied().unwrap_or(false)
+                    && matches!(rcpt.status, Status::Scheduled | Status::TemporaryFailure(_))
+                {
+                    rcpt.status = Status::PermanentFailure(Box::new(ErrorDetails {
+                        entity: "localhost".into(),
+                        details: queue::Error::Io("Delivery canceled.".into()),
+                    }));
+                    modified_rcpts.insert(idx);
+                }
+            }
+            let status = if modified_rcpts.is_empty() {
+                None
+            } else if message.message.recipients.iter().any(|recipient| {
+                matches!(
+                    recipient.status,
+                    Status::TemporaryFailure(_) | Status::Scheduled
+                )
+            }) {
+                message
+                    .save_registry_changes(set.server, prev_events, modified_rcpts)
+                    .await
+                    .failure("Queue update operation failed")
+            } else {
+                message
+                    .remove_registry(set.server, prev_events, version)
+                    .await
+                    .failure("Queue delete operation failed")
+            };
+            match status {
+                None => set.response.destroyed.push(id),
+                Some(description) => set
+                    .response
+                    .not_destroyed
+                    .append(id, SetError::forbidden().with_description(description)),
+            }
+            continue;
+        }
         // SPDX-SnippetEnd
 
         let prev_events = message.message.next_events();
@@ -330,7 +411,25 @@ pub(crate) async fn queued_message_get(
             continue;
         }
         // SPDX-SnippetEnd
-        get.insert(id, map_message(message_in, id.id()).into_value());
+        #[cfg_attr(not(feature = "enterprise"), allow(unused_mut))]
+        let mut message = map_message(message_in, id.id());
+        // SPDX-SnippetBegin
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+        // SPDX-License-Identifier: LicenseRef-SEL
+        #[cfg(feature = "enterprise")]
+        if let Some(tenant_id) = tenant_id
+            && let Some(visible) = message_in.tenant_recipients(get.server, tenant_id).await?
+        {
+            // Hide the recipients of other tenants
+            let recipients = std::mem::take(&mut message.recipients);
+            for ((address, rcpt), visible) in recipients.into_iter().zip(visible) {
+                if visible {
+                    message.recipients.append(address, rcpt);
+                }
+            }
+        }
+        // SPDX-SnippetEnd
+        get.insert(id, message.into_value());
     }
 
     Ok(get)

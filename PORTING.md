@@ -1,6 +1,6 @@
 # Porting the feat/dev-enterprise patches to v1.1.0
 
-Branch `port/v1.1.0`, based on tag `v1.1.0` (e7cde9b3). Source branch: `feat/dev-enterprise` (based on v0.15.5).
+Branch `port/v1.3.0`, based on tag `v1.3.0` (0457bd74). Rebased from `port/v1.1.0` (base tag `v1.1.0`, e7cde9b3) on 2026-12-15; see "Rebase onto v1.3.0" at the end. Source branch: `feat/dev-enterprise` (based on v0.15.5).
 
 Status codes:
 
@@ -8,7 +8,7 @@ Status codes:
 - **b**: the code no longer exists in v1.1.0.
 - **c**: still vulnerable; ported in the commit listed.
 
-Line numbers refer to the `port/v1.1.0` head after these commits.
+Line numbers refer to the `port/v1.1.0` head after these commits; the v1.3.0 rebase shifted some upstream line numbers.
 
 ## Commits not ported
 
@@ -81,3 +81,13 @@ Upstream already supports Anthropic with a Console API key: `AiModel::Anthropic`
 
 - `x:Action` variants (`AnthropicOAuth*`, `AiModelTest`): not added. The OAuth actions fall with Group B. `AiModelTest` alone would mean adding an action to the generated registry schema. That can be a separate change if wanted.
 - The fork's 37 unit tests cover the OAuth PKCE flow, the token store and the fork's own LLM request and response code. None of that code is on this branch, so they do not apply. The three `dev_enterprise` tests fall with Group A.
+
+## Rebase onto v1.3.0 (2026-12-15)
+
+`port/v1.1.0` was rebased onto tag `v1.3.0` (upstream/main, 9 commits past v1.1.0: ACME ECDSA P-384 keys, DNS-record publishing on `mailExchangers`/`publishRecords` changes, an IMAP `COPY`/`MOVE` race fix, an IMAP fix for concurrent sessions, version bumps) and renamed `port/v1.3.0`. Pre-rebase backup branch: `backup/port-v1.1.0-pre-v1.3`.
+
+- `7483428f` (AI redirect policy) and `2ac61d58` (IdBimap) applied clean: upstream did not touch `enterprise/ai/config.rs`, `bimap.rs` or `queued_message.rs` between v1.1.0 and v1.3.0.
+- `ecb65631` (tenant domain verification): one textual conflict in the `use` block of `crates/jmap/src/registry/mapping/domain.rs` (upstream added `sync::Arc` and the new `outbound` types). Resolved by keeping upstream's imports plus the enterprise `Tenant` import. The verification logic applied clean: upstream's v1.3.0 refactor moved logo validation out of `validate_domain` and dropped its `outbound_policy` parameter, which `verify_tenant_domain` never used.
+- `32a908cb` (per-recipient queue scoping): auto-merged. Upstream v1.3.0 rewrote `assign_tenants` to store a single owner tenant (`owner_tenant()`: the authenticated return path's tenant, else the tenant shared by all recipients), so `tenant_ids` now holds 0 or 1 entries instead of every recipient tenant. The fork's `tenant_recipients` helpers and the get/update/destroy scoping in `queued_message.rs` sit behind the same `has_tenant` gates as before. A recipient-only tenant now fails `has_tenant` entirely under the owner model, which is stricter than the fork's hiding, and the fork code stays correct for the owner path (`tenant_recipients` returns `None` for the sender, `Some(flags)` otherwise).
+
+Gates after the rebase: `cargo check --locked -p stalwart` (default features: rocks, enterprise, keep, exchange) passes; `cargo check --locked -p jmap -p smtp -p common -p utils` (no enterprise) passes; `cargo test --locked -p utils --lib` passes (bimap lookup test); `cargo clippy` reports no warnings in the five touched files. `rustfmt --check` flags formatting drift in pristine upstream v1.3.0 files too (local rustfmt is newer than upstream's), so the touched files keep upstream's own style and were not reformatted.
